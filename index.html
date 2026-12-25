@@ -13,11 +13,12 @@ canvas{width:100%;height:100%;display:block;touch-action:none;cursor:pointer}
 <button id="again" type="button">换个好友</button></div>
 <script>
 'use strict';
-/* ===== 猜猜炸哪个 v3（Jake 2026-12-26 设计）=====
+/* ===== 猜猜炸哪个 v3.1（Jake 2026-12-26 设计，一局炸三次）=====
    不露脸：全屏游戏画面、没有自拍小窗，眨眼只作触发（原型点击/空格模拟眨眼）。
    流程：好友轮播抽中→短暂显示头像+ID记住→飞机侧面飞过→转投弹口瞄准镜视角
         →地面三个小靶子（一个真朋友+两个有点像的头像，不显示ID，猜哪个）
         →眨眼投弹（瞄准镜摆动+风力+前冲，辅助虚线保留）→揭晓ID评分→下一轮。
+   一局共3次投弹（3轮换好友），顶部炸弹图标逐个熄灭，第3次炸完出结算画面，再来一局重开。
    性能：DPR上限1.5 / 地面与侧面背景预渲染 / 精灵 / 粒子池 / 固定步进 / 自动降档。
 */
 const cv=document.getElementById('c'),x=cv.getContext('2d',{alpha:false});
@@ -224,7 +225,8 @@ function drawBombShape(c,bx,by,rot,s){
    spin 轮播 → memorize 记住好友(头像+ID) → flyby 飞机飞过 → aim 投弹口瞄准(三靶子无ID)
    → fly 炸弹下落 → boom 爆炸揭晓 → result 点击下一轮 */
 let T=0,state='spin',stateT=0,shake=0,flash=0,slow=1;
-let round=1,score=0,combo=0,best=0;
+const BOMBS_PER_GAME=3;
+let round=1,score=0,combo=0,best=0,bombsLeft=BOMBS_PER_GAME,correctCount=0,results=[];
 try{best=+(localStorage.bombBest||0);}catch(e){}
 let friend=null,targets=[],wind=0,groundScroll=0;
 let spinFrom=0,spinSteps=0,spinIndex=-1;
@@ -275,17 +277,29 @@ function aimPoint(){
   const landY=cy+88;                 // 前冲：落点在瞄准点下方
   return{cx,cy,landX,landY};
 }
+function restartGame(){
+  round=1;score=0;combo=0;bombsLeft=BOMBS_PER_GAME;correctCount=0;results=[];
+  startRound();
+}
+function ratingText(){
+  if(correctCount>=3)return '好友雷达拉满';
+  if(correctCount===2)return '眼力不错，就差一点';
+  if(correctCount===1)return '朋友在你心里若隐若现';
+  return '你朋友看了都沉默';
+}
 function drop(){
-  if(state==='result'){round++;startRound();return;}
+  if(state==='settle'){restartGame();return;}
+  if(state==='result'){if(round<BOMBS_PER_GAME){round++;startRound();}return;}
   if(state!=='aim')return;
   const a=aimPoint();
+  bombsLeft=Math.max(0,bombsLeft-1);
   state='fly';stateT=0;
   bomb={x:270,y:120,tx:a.landX,ty:a.landY,t:0,dur:.95};
 }
 addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault();drop();}
-  if(e.code==='KeyR'){round=1;score=0;combo=0;startRound();}});
+  if(e.code==='KeyR')restartGame();});
 cv.addEventListener('pointerdown',drop);
-document.getElementById('again').addEventListener('click',e=>{e.stopPropagation();startRound();});
+document.getElementById('again').addEventListener('click',e=>{e.stopPropagation();if(state==='settle')restartGame();else startRound();});
 
 const PCOLORS=['#fff3b0','#ffd23f','#ff8c1a','#ff4d00','#c12700'];
 function explode(bx,by){
@@ -308,15 +322,19 @@ function explode(bx,by){
   let near=null,nd=1e9;
   for(const t of targets){const d=Math.hypot(bx-t.x,by-t.y);if(d<nd){nd=d;near=t;}}
   if(near&&nd<58)near.hit=1;
-  if(near&&near.isFriend&&nd<46){lastPts=100;combo++;lastPts+=(combo-1)*20;
+  let guessed=false;
+  if(near&&near.isFriend&&nd<46){lastPts=100;combo++;lastPts+=(combo-1)*20;guessed=true;
     lastLabel='猜对了！炸中 @'+friend.name+'！';}
-  else if(near&&near.isFriend&&nd<92){lastPts=60;combo++;lastPts+=(combo-1)*20;
+  else if(near&&near.isFriend&&nd<92){lastPts=60;combo++;lastPts+=(combo-1)*20;guessed=true;
     lastLabel='擦边炸中 @'+friend.name+'！';}
   else if(near&&!near.isFriend&&nd<72){lastPts=-30;combo=0;
     lastLabel='炸错人了！那不是 @'+friend.name;}
   else{lastPts=0;combo=0;lastLabel='差一点！@'+friend.name+' 在那儿';}
   score=Math.max(0,score+lastPts);
-  lastSub=(lastPts>0?'+':'')+lastPts+(combo>1?'  连击 ×'+combo:'')+'  ·  点击下一轮';
+  if(guessed)correctCount++;
+  results.push({name:friend.name,pts:lastPts,correct:guessed});
+  lastSub=(lastPts>0?'+':'')+lastPts+(combo>1?'  连击 ×'+combo:'')+
+    (round>=BOMBS_PER_GAME?'  ·  最后一弹，看结算':'  ·  还剩 '+bombsLeft+' 弹，点击下一轮');
   say(lastLabel,lastSub);
 }
 
@@ -343,8 +361,12 @@ function update(dt){
     const near=bomb.t>.72;slow=near?.45:1;
     if(bomb.t>=1){const bx=bomb.tx,by=bomb.ty;bomb=null;explode(bx,by);}
   }else if(state==='boom'){
-    if(stateT>1.5){state='result';stateT=0;
-      best=Math.max(best,score);try{localStorage.bombBest=best;}catch(e){}}
+    if(stateT>1.5){
+      best=Math.max(best,score);try{localStorage.bombBest=best;}catch(e){}
+      state=(round>=BOMBS_PER_GAME)?'settle':'result';stateT=0;
+    }
+  }else if(state==='settle'){
+    if(DEMO&&stateT>3.5)restartGame();
   }
   for(const p of parts){if(!p.on)continue;p.l-=dt/p.d;if(p.l<=0){p.on=false;continue;}p.vy+=300*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;}
   for(const p of smokes){if(!p.on)continue;p.l-=dt/p.d;if(p.l<=0){p.on=false;continue;}p.x+=p.vx*dt;p.y+=p.vy*dt;p.r+=22*dt;}
@@ -539,12 +561,19 @@ function drawHUD(){
   x.beginPath();x.roundRect(16,16,508,64,18);x.stroke();
   x.textAlign='left';x.fillStyle='#ffd23f';x.font='900 22px '+FONT;x.fillText('★',32,59);
   x.fillStyle='#fff';x.font='900 25px '+FONT;x.fillText('得分 '+score,58,58);
-  x.textAlign='center';x.font='800 20px '+FONT;x.fillText('第 '+round+' 轮',300,44);
+  x.textAlign='center';x.font='800 20px '+FONT;x.fillText('第 '+round+'/'+BOMBS_PER_GAME+' 炸',286,44);
   x.font='700 16px '+FONT;
   x.fillStyle=wind===0?'#cfe8ff':(wind>0?'#ffd23f':'#9fd8ef');
-  x.fillText(wind===0?'无风':'风 '+(wind>0?'→ ':'← ')+Math.abs(wind),300,68);
+  x.fillText(wind===0?'无风':'风 '+(wind>0?'→ ':'← ')+Math.abs(wind),286,68);
+  // 剩余炸弹：💣逐个熄灭（已用变灰）
+  x.textAlign='center';x.font='21px sans-serif';
+  for(let i=0;i<BOMBS_PER_GAME;i++){
+    x.globalAlpha=i<bombsLeft?1:.22;
+    x.fillText('💣',448+i*30,46);
+  }
+  x.globalAlpha=1;
   x.textAlign='right';x.fillStyle='rgba(255,255,255,.75)';x.font='700 15px '+FONT;
-  x.fillText('最高 '+best,508,58);
+  x.fillText('最高 '+best,508,70);
   if(combo>1){x.textAlign='left';x.fillStyle='#ffd23f';x.font='900 24px '+FONT;x.fillText('连击 ×'+combo,24,118);}
   if(msgT>0&&(state==='aim'||state==='boom'||state==='result')){
     const a=Math.min(1,msgT),sc=1+Math.max(0,msgT-2.1)*1.2;
@@ -571,9 +600,44 @@ function drawHUD(){
   x.textAlign='center';x.fillStyle='#fff';x.font='900 21px '+FONT;
   const btn=state==='spin'?'🎯 正在抽好友…':state==='memorize'?'👀 记住他的头像':
     state==='flyby'?'✈️ 飞机就位…':state==='aim'?'👁 眨眼投弹（点击模拟）':
-    state==='fly'?'💣 炸弹下落中…':'👁 点击下一轮';
+    state==='fly'?'💣 炸弹下落中…':state==='settle'?'🔄 再来一局':'👁 点击下一轮';
   x.fillText(btn,270,918);
   if(slow<1&&state==='fly'){x.fillStyle='rgba(255,255,255,.92)';x.font='800 17px '+FONT;x.fillText('慢动作…',270,852);}
+}
+function drawSettle(){
+  x.fillStyle='rgba(8,14,24,.45)';x.fillRect(0,0,W,H);
+  const pop=1+Math.max(0,.3-stateT)*.6;
+  x.save();x.translate(270,478);x.scale(pop,pop);x.translate(-270,-478);
+  rr(x,62,252,416,452,28,'rgba(13,24,38,.92)');
+  x.strokeStyle='rgba(255,210,63,.75)';x.lineWidth=3;
+  x.beginPath();x.roundRect(62,252,416,452,28);x.stroke();
+  x.textAlign='center';
+  x.font='44px sans-serif';x.fillText(correctCount>=3?'🏆':correctCount>=2?'🎯':correctCount>=1?'👀':'💨',270,322);
+  x.fillStyle='#ffd23f';x.font='900 17px '+FONT;x.fillText('★ 一 局 结 算 ★',270,354);
+  let fs=40;x.font='900 '+fs+'px '+FONT;
+  const rt=ratingText(),tw=x.measureText(rt).width;
+  if(tw>380){fs=Math.floor(fs*380/tw);x.font='900 '+fs+'px '+FONT;}
+  x.lineWidth=9;x.lineJoin='round';x.strokeStyle='rgba(38,54,69,.94)';
+  x.strokeText(rt,270,404);
+  const tg=x.createLinearGradient(0,404-fs,0,412);
+  tg.addColorStop(0,'#fff6c9');tg.addColorStop(.55,'#ffd23f');tg.addColorStop(1,'#ff8c1a');
+  x.fillStyle=tg;x.fillText(rt,270,404);
+  x.fillStyle='#fff';x.font='900 30px '+FONT;
+  x.fillText('总分 '+score,270,458);
+  x.font='800 21px '+FONT;x.fillStyle='rgba(255,255,255,.85)';
+  x.fillText('猜对 '+correctCount+' / '+BOMBS_PER_GAME+' 次',270,492);
+  // 每弹明细
+  results.forEach((r,i)=>{
+    const ry=540+i*44;
+    rr(x,102,ry-27,336,38,19,r.correct?'rgba(255,210,63,.18)':'rgba(255,255,255,.07)');
+    x.textAlign='left';x.fillStyle='#fff';x.font='800 19px '+FONT;
+    x.fillText((r.correct?'✅':'❌')+' 第'+(i+1)+'弹 @'+r.name,122,ry);
+    x.textAlign='right';x.fillStyle=r.pts>0?'#ffd23f':'rgba(255,255,255,.65)';
+    x.fillText((r.pts>0?'+':'')+r.pts,418,ry);
+  });
+  x.textAlign='center';x.fillStyle='rgba(255,255,255,.65)';x.font='700 16px '+FONT;
+  x.fillText('最高 '+best+' 分 · 分享给朋友，看看他猜得准不准',270,682);
+  x.restore();
 }
 function draw(){
   x.setTransform(viewScale,0,0,viewScale,0,0);
@@ -582,7 +646,7 @@ function draw(){
   if(state==='spin')drawRoulette();
   else if(state==='memorize')drawMemorize();
   else if(state==='flyby')drawFlyby();
-  else drawScope();
+  else{drawScope();if(state==='settle')drawSettle();}
   if(flash>0){x.fillStyle='rgba(255,240,190,'+flash+')';x.fillRect(-30,-30,W+60,H+60);}
   x.restore();
   x.setTransform(viewScale,0,0,viewScale,0,0);
@@ -614,8 +678,9 @@ if(TP!==null){
   for(let i=0;i<tt*60;i++)update(STEP);
   draw();
 }else requestAnimationFrame(frame);
-window.__bomb={drop,startRound,update,STEP,aimPoint,
+window.__bomb={drop,startRound,restartGame,update,draw,STEP,aimPoint,
   state:()=>({state,round,score,combo,wind,quality,fps:Math.round(fpsEMA),
+    bombsLeft,correctCount,results:results.slice(),rating:ratingText(),
     friendName:friend?friend.name:null,reveal,lastPts,lastLabel,
     targets:targets.map(t=>({x:t.x,y:t.y,isFriend:t.isFriend,hit:t.hit})),
     activeParts:parts.filter(p=>p.on).length})};
